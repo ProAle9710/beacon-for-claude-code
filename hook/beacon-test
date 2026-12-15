@@ -1,0 +1,353 @@
+#!/usr/bin/python3
+"""Pruebas para Beacon (extensión + hook).
+
+  beacon-test hook          tests automáticos del hook (HOME aislado, no toca tu barra)
+  beacon-test demo [-v N]   escenario animado en la barra con sesiones falsas (~1 min)
+  beacon-test set ESTADO [TEXTO] [--progress n/m] [--activity X] [--id ID]
+                                inyecta/actualiza una sesión falsa (working|waiting|done)
+  beacon-test list          muestra las sesiones que ve la extensión
+  beacon-test clean         borra las sesiones falsas (id test-*)
+
+Las sesiones falsas usan id 'test-…' y se borran al acabar la demo o con 'clean'.
+"""
+import argparse, json, os, signal, subprocess, sys, tempfile, time
+
+# Desde el repo se prueba el hook de al lado; instalado, el de ~/.claude/hooks.
+_here = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'beacon-status.py')
+HOOK = _here if os.path.exists(_here) else os.path.expanduser('~/.claude/hooks/beacon-status.py')
+SESS = os.path.expanduser('~/.cache/beacon/sessions')
+PREFIX = 'test-'
+
+G, R, Y, D, N = '\033[32m', '\033[31m', '\033[33m', '\033[2m', '\033[0m'
+
+
+# ───────────────────────── sesiones falsas ─────────────────────────
+
+def sid(name):
+    return name if name.startswith(PREFIX) else PREFIX + name
+
+
+def write_session(name, **kw):
+    os.makedirs(SESS, exist_ok=True)
+    path = os.path.join(SESS, sid(name) + '.json')
+    try:
+        with open(path) as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        s = {'started': time.time()}
+    s.update(session=sid(name), cwd=kw.pop('cwd', None) or s.get('cwd') or f'/home/demo/{name}',
+             ts=time.time(), tab=None)
+    s.update(kw)
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(s, f)
+    os.replace(tmp, path)
+
+
+def clean(quiet=False):
+    n = 0
+    if os.path.isdir(SESS):
+        for f in os.listdir(SESS):
+            if f.startswith(PREFIX):
+                os.remove(os.path.join(SESS, f))
+                n += 1
+    if not quiet:
+        print(f'{n} sesión(es) de prueba borradas')
+
+
+def cmd_set(a):
+    prog = None
+    if a.progress:
+        n, m = a.progress.split('/')
+        prog = [int(n), int(m)]
+    kw = dict(state=a.state, progress=prog)
+    if a.text is not None:
+        kw.update(text=a.text, full=a.text)
+    if a.activity is not None:
+        kw['activity'] = a.activity
+    elif a.state == 'working':
+        kw['activity'] = 'Thinking…'
+    elif a.state == 'waiting':
+        kw['activity'] = 'Claude needs your permission to use Bash'
+    else:
+        kw['activity'] = ''
+    write_session(a.id, **kw)
+    print(f'{sid(a.id)} → {a.state}')
+
+
+def cmd_list(_a):
+    if not os.path.isdir(SESS):
+        print('(sin sesiones)')
+        return
+    now = time.time()
+    for f in sorted(os.listdir(SESS)):
+        if not f.endswith('.json'):
+            continue
+        try:
+            s = json.load(open(os.path.join(SESS, f)))
+        except (OSError, ValueError):
+            print(f'{R}{f}: JSON inválido{N}')
+            continue
+        age = int(now - s.get('ts', 0))
+        tag = f'{Y}[test]{N} ' if f.startswith(PREFIX) else ''
+        p = s.get('progress')
+        print(f"{tag}{s.get('state', '?'):8} {age:>5}s  {os.path.basename(s.get('cwd') or '?'):18} "
+              f"{('[%d/%d] ' % tuple(p)) if p else ''}{s.get('text', '')[:50]}"
+              f"{D}  {s.get('activity', '')[:40]}{N}")
+
+
+def cmd_demo(a):
+    sp = a.velocidad
+
+    def step(msg, secs):
+        print(f'  {D}·{N} {msg}')
+        time.sleep(secs / sp)
+
+    signal.signal(signal.SIGINT, lambda *_: (clean(True), print('\ninterrumpido, limpio'), sys.exit(130)))
+    clean(True)
+    print('Mira la barra superior. Ctrl+C para cortar (limpia igualmente).\n')
+    try:
+        step('1 sesión: arranca (done)', 0)
+        write_session('proyecto-web', state='done', text='Session started', activity='', progress=None)
+        time.sleep(2 / sp)
+
+        step('trabajando: Thinking…', 0)
+        write_session('proyecto-web', state='working', activity='Thinking…', text='', prompt='arregla los tests')
+        time.sleep(3 / sp)
+        tools = ['Read: app.js', 'Grep: TODO', 'Bash: npm test', 'Edit: app.js', 'Bash: npm test']
+        for i, t in enumerate(tools, 1):
+            write_session('proyecto-web', state='working', activity=t,
+                          text=f'Arreglando tests ({i}/5)', progress=[i, 5])
+            step(f'herramienta + barra de progreso {i}/5 — {t}', 2)
+
+        step('esperando permiso (⚠)', 0)
+        write_session('proyecto-web', state='waiting', activity='Claude needs your permission to use Bash')
+        time.sleep(4 / sp)
+
+        step('termina con línea ▸ (✓)', 0)
+        write_session('proyecto-web', state='done', activity='', progress=None,
+                      text='Listo: 12 tests pasan, falta hacer commit')
+        time.sleep(3 / sp)
+
+        step('segunda sesión en paralelo (2 segmentos)', 0)
+        write_session('backend', state='working', activity='Bash: cargo build --release', text='')
+        time.sleep(3 / sp)
+
+        step('tercera sesión pidiendo decisión (prioridad a waiting)', 0)
+        write_session('infra', state='waiting', activity='Necesito: que elijas región AWS',
+                      text='Necesito: que elijas región AWS')
+        time.sleep(4 / sp)
+
+        step('cuarta y quinta sesión (caben 4: se oculta una "done" y aparece "+1")', 0)
+        write_session('docs', state='done', text='Docs regeneradas', activity='')
+        time.sleep(0.2)
+        write_session('scripts', state='working', activity='Thinking…', text='', progress=[1, 3])
+        time.sleep(4 / sp)
+
+        step('la más antigua (proyecto-web) pasa a ⚠: debe seguir visible, se oculta otra "done"', 0)
+        write_session('proyecto-web', state='waiting', activity='Claude needs your permission to use Edit')
+        time.sleep(4 / sp)
+        write_session('proyecto-web', state='done', activity='', text='Listo: 12 tests pasan')
+
+        step('texto muy largo (debe recortarse con …)', 0)
+        write_session('backend', state='working', text='Compilando el backend con todas las features '
+                      'activadas para comprobar que no hay regresiones en ningún módulo',
+                      activity='Bash: cargo build --release --all-features')
+        time.sleep(4 / sp)
+
+        step('sesión vieja (ts hace 25 h → la extensión debe borrarla)', 0)
+        write_session('vieja', state='done', text='NO deberías ver esto')
+        p = os.path.join(SESS, sid('vieja') + '.json')
+        s = json.load(open(p)); s['ts'] = time.time() - 25 * 3600; json.dump(s, open(p, 'w'))
+        step('working colgado (ts hace 30 min → debe verse como done)', 0)
+        write_session('colgada', state='working', text='Colgada', activity='Bash: sleep infinity')
+        p = os.path.join(SESS, sid('colgada') + '.json')
+        s = json.load(open(p)); s['ts'] = time.time() - 30 * 60; json.dump(s, open(p, 'w'))
+        time.sleep(4 / sp)
+        step('sesión que se cuelga SIN más eventos: a los ~10 s debe dejar de girar (v5+)', 0)
+        write_session('muda', state='working', text='Muda', activity='Bash: algo eterno')
+        p = os.path.join(SESS, sid('muda') + '.json')
+        s = json.load(open(p)); s['ts'] = time.time() - 20 * 60 + 8; json.dump(s, open(p, 'w'))
+        time.sleep(12)  # tiempo real: depende del timer de la extensión
+        gone = not os.path.exists(os.path.join(SESS, sid('vieja') + '.json'))
+        print(f"  {'%s✓' % G if gone else '%s?' % Y}{N} sesión vieja "
+              f"{'borrada por la extensión' if gone else 'aún en disco (se borra al refrescar)'}")
+
+        step('todas terminan', 0)
+        for n in ('backend', 'infra', 'docs', 'scripts', 'colgada', 'muda'):
+            write_session(n, state='done', activity='', progress=None, text=f'Listo: {n}')
+        time.sleep(4 / sp)
+    finally:
+        clean(True)
+        print('\nDemo terminada, sesiones de prueba borradas (la barra debe volver a la normalidad).')
+
+
+# ───────────────────────── tests del hook ─────────────────────────
+
+class HookEnv:
+    """HOME temporal: el hook escribe en $HOME/.cache/beacon/sessions."""
+
+    def __init__(self):
+        self.home = tempfile.mkdtemp(prefix='cpop-test-')
+        self.transcript = os.path.join(self.home, 't.jsonl')
+        open(self.transcript, 'w').close()
+        self.sid = 'abc'
+
+    def add(self, role, content, **extra):
+        msg = {'type': role, 'message': {'role': role, 'content': content}, **extra}
+        with open(self.transcript, 'a') as f:
+            f.write(json.dumps(msg) + '\n')
+
+    def fire(self, event, env=None, **kw):
+        d = {'hook_event_name': event, 'session_id': self.sid,
+             'transcript_path': self.transcript, 'cwd': '/home/x/proj', **kw}
+        e = {k: v for k, v in os.environ.items() if k != 'BEACON_TAB'}
+        e.update(HOME=self.home, **(env or {}))
+        r = subprocess.run([sys.executable, HOOK], input=json.dumps(d), text=True,
+                           env=e, capture_output=True, timeout=10)
+        return r
+
+    @property
+    def path(self):
+        return os.path.join(self.home, '.cache/beacon/sessions', self.sid + '.json')
+
+    def state(self):
+        try:
+            return json.load(open(self.path))
+        except (OSError, ValueError):
+            return None
+
+
+def run_hook_tests():
+    results = []
+
+    def check(name, cond, detail=''):
+        results.append(cond)
+        print(f"  {G + '✓' if cond else R + '✗'}{N} {name}" + ('' if cond else f'  {D}{detail}{N}'))
+
+    def text(t):
+        return [{'type': 'text', 'text': t}]
+
+    print('Hook:', HOOK)
+
+    h = HookEnv()
+    r = h.fire('SessionStart')
+    s = h.state()
+    check('SessionStart crea archivo done', s and s['state'] == 'done', s)
+    check('el hook no escribe nada en stdout/stderr', not r.stdout and not r.stderr, (r.stdout, r.stderr))
+
+    h.add('user', 'arregla los tests')
+    h.fire('UserPromptSubmit', prompt='arregla   los\ntests')
+    s = h.state()
+    check('UserPromptSubmit → working / Thinking…', s['state'] == 'working' and s['activity'] == 'Thinking…', s)
+    check('prompt normalizado', s.get('prompt') == 'arregla los tests', s.get('prompt'))
+
+    h.fire('PreToolUse', tool_name='Bash', tool_input={'command': 'npm test', 'description': 'Run tests'})
+    check('PreToolUse Bash usa description', h.state()['activity'] == 'Bash: Run tests', h.state()['activity'])
+    h.fire('PreToolUse', tool_name='Edit', tool_input={'file_path': '/a/b/app.js'})
+    check('Edit muestra basename', h.state()['activity'] == 'Edit: app.js', h.state()['activity'])
+    h.fire('PreToolUse', tool_name='mcp__claude-in-chrome__navigate', tool_input={})
+    check('quita prefijo mcp__server__', h.state()['activity'] == 'navigate', h.state()['activity'])
+
+    h.add('assistant', text('Voy a mirar.\n\n▸ [2/5] Revisando **tests**'))
+    h.fire('PostToolUse', tool_name='Read', tool_input={'file_path': '/x/y.py'})
+    s = h.state()
+    check('línea ▸ → text sin markdown', s['text'] == 'Revisando tests', s['text'])
+    check('[2/5] → progress', s['progress'] == [2, 5], s['progress'])
+
+    h.fire('Notification', message='Claude needs your permission to use Bash')
+    check('Notification → waiting', h.state()['state'] == 'waiting', h.state())
+
+    h.add('assistant', text('Hecho todo.\n\n▸ Listo: 12 tests pasan'))
+    h.fire('Stop')
+    s = h.state()
+    check('Stop → done', s['state'] == 'done' and s['activity'] == '', s)
+    check('Stop toma la última ▸', s['text'] == 'Listo: 12 tests pasan' and s['progress'] is None, s)
+    check('full = último mensaje', s['full'].startswith('Hecho todo.'), s['full'][:40])
+
+    h.fire('Notification', message='Claude is waiting for your input')
+    check('aviso de inactividad tras done NO pasa a waiting', h.state()['state'] == 'done', h.state()['state'])
+
+    # Stop con last_assistant_message que aún no está en el transcript
+    h.add('user', 'otra cosa')
+    h.fire('UserPromptSubmit', prompt='otra cosa')
+    check('nuevo prompt limpia text/progress', h.state()['text'] == '' and h.state()['progress'] is None, h.state())
+    h.fire('Stop', last_assistant_message='Ok.\n▸ Necesito: tu decisión')
+    check('Stop usa last_assistant_message', h.state()['text'] == 'Necesito: tu decisión', h.state()['text'])
+
+    # sin línea ▸: primera línea del mensaje
+    h.add('user', 'hola')
+    h.fire('UserPromptSubmit', prompt='hola')
+    h.add('assistant', text('- **Hola**, ¿qué tal?\nsegunda línea'))
+    h.fire('Stop')
+    check('sin ▸ usa primera línea limpia', h.state()['text'] == 'Hola, ¿qué tal?', h.state()['text'])
+
+    # tool_result y recordatorios no cortan el turno
+    h.add('user', 'pregunta')
+    h.fire('UserPromptSubmit', prompt='pregunta')
+    h.add('assistant', text('▸ [1/2] paso uno'))
+    h.add('user', [{'type': 'tool_result', 'tool_use_id': 'x', 'content': 'ok'}])
+    h.add('user', '<system-reminder>bla</system-reminder>')
+    h.add('assistant', text('sigo'))
+    h.fire('Stop')
+    s = h.state()
+    check('tool_result/<reminder> no cortan el turno', s['text'] == 'paso uno' and s['progress'] == [1, 2], s)
+
+    h.fire('PreCompact')
+    check('PreCompact → Compactando', h.state()['activity'] == 'Compacting context…', h.state())
+
+    h.fire('Stop', env={'BEACON_TAB': 'tab-7'})
+    check('BEACON_TAB se guarda en tab', h.state()['tab'] == 'tab-7', h.state().get('tab'))
+
+    before = h.state()
+    h.fire('stop', cursor_version='1.0')
+    check('eventos de Cursor se ignoran', h.state()['ts'] == before['ts'], '')
+    h.fire('EventoRaro')
+    check('eventos desconocidos se ignoran', h.state()['ts'] == before['ts'], '')
+
+    r = subprocess.run([sys.executable, HOOK], input='no es json', text=True,
+                       env=dict(os.environ, HOME=h.home), capture_output=True)
+    check('stdin inválido: exit 0 y sin ruido', r.returncode == 0 and not r.stderr, r)
+
+    h2 = HookEnv(); h2.transcript = '/no/existe.jsonl'
+    h2.fire('Stop', last_assistant_message='▸ ok')
+    check('transcript inexistente no rompe', h2.state() and h2.state()['text'] == 'ok', h2.state())
+
+    h.fire('SessionEnd')
+    check('SessionEnd borra el archivo', not os.path.exists(h.path), '')
+
+    # el hijo desacoplado relee el transcript tarde
+    h3 = HookEnv()
+    h3.add('user', 'x')
+    h3.fire('UserPromptSubmit', prompt='x')
+    h3.fire('PostToolUse', tool_name='Read', tool_input={})
+    h3.add('assistant', text('▸ [3/4] escrito tarde'))
+    time.sleep(1.2)
+    check('relectura diferida recoge mensaje tardío', h3.state()['text'] == 'escrito tarde', h3.state()['text'])
+
+    ok = sum(results)
+    print(f"\n{G if ok == len(results) else R}{ok}/{len(results)} OK{N}")
+    time.sleep(2.5)  # dejar terminar a los hijos antes de borrar
+    for env in (h, h2, h3):
+        subprocess.run(['rm', '-rf', env.home])
+    return ok == len(results)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('hook')
+    d = sub.add_parser('demo'); d.add_argument('-v', '--velocidad', type=float, default=1.0)
+    s = sub.add_parser('set')
+    s.add_argument('state', choices=['working', 'waiting', 'done'])
+    s.add_argument('text', nargs='?')
+    s.add_argument('--progress'); s.add_argument('--activity'); s.add_argument('--id', default='manual')
+    sub.add_parser('list'); sub.add_parser('clean')
+    a = ap.parse_args()
+    if a.cmd == 'hook':
+        sys.exit(0 if run_hook_tests() else 1)
+    {'demo': cmd_demo, 'set': cmd_set, 'list': cmd_list, 'clean': lambda _: clean()}[a.cmd](a)
+
+
+if __name__ == '__main__':
+    main()

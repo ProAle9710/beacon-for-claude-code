@@ -1,0 +1,7 @@
+{
+  "uuid": "beacon@proale9710.github.io",
+  "name": "Beacon for Claude Code",
+  "description": "Live status of every Claude Code session in the top bar (spinner, progress, ⚠ when it needs you, ✓ when done) plus a drop-down tabbed terminal. Click a session to jump to it, even if it runs in another window.\n\nNeeds the companion hook: see the homepage. Not affiliated with Anthropic.",
+  "url": "https://github.com/ProAle9710/beacon-for-claude-code",
+  "shell-version": ["51"]
+}

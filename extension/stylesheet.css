@@ -1,0 +1,14 @@
+.beacon-box { spacing: 6px; }
+.beacon-segs { spacing: 8px; }
+.beacon-seg { spacing: 6px; padding: 0 4px; border-radius: 6px; }
+.beacon-seg:hover { background-color: rgba(255,255,255,0.08); }
+.beacon-seg-current { background-color: rgba(255,255,255,0.10); }
+.beacon-sep { color: rgba(255,255,255,0.35); }
+.beacon-idle { color: rgba(255,255,255,0.6); }
+.beacon-working { color: #e5c07b; }
+.beacon-waiting { color: #e06c75; font-weight: bold; }
+.beacon-done { color: #98c379; }
+.beacon-bar { width: 40px; height: 6px; border-radius: 3px; background-color: rgba(255,255,255,0.18); }
+.beacon-fill { height: 6px; border-radius: 3px; background-color: #98c379; }
+.beacon-menu { min-width: 380px; max-width: 520px; }
+.beacon-spin { color: #d97757; font-family: "Adwaita Mono", monospace; font-weight: bold; min-width: 14px; text-align: center; }

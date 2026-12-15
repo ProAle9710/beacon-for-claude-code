@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Beacon for Claude Code
+Comment=Drop-down Claude Code terminal
+Icon=io.github.proale9710.Beacon
+Exec=gjs -m @EXT_DIR@/app.js
+Terminal=false
+NoDisplay=true
+StartupWMClass=io.github.proale9710.Beacon
